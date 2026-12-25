@@ -129,8 +129,24 @@ def translate_error(exc: BaseException) -> tuple[str, str]:
             code, message = c, msg
             break
 
-    raw_tail = str(exc).strip().splitlines()
-    tail = strip_control_chars(raw_tail[-1])[:180] if raw_tail else ""
+    # Build tail from the most informative source available.
+    # yt-dlp exceptions often put the real error in .stderr or .msg,
+    # not in str(exc) — so check all three.
+    tail_sources: list[str] = [str(exc)]
+    if isinstance(stderr, str) and stderr.strip():
+        tail_sources.append(stderr.strip())
+    msg_attr = getattr(exc, "msg", "")
+    if isinstance(msg_attr, str) and msg_attr.strip():
+        tail_sources.append(msg_attr.strip())
+
+    tail = ""
+    for src in tail_sources:
+        lines = src.splitlines()
+        if lines:
+            candidate = strip_control_chars(lines[-1])[:180]
+            if candidate:
+                tail = candidate
+                break
     if tail:
         message = f"{message}｜{tail}"
     return code, message
@@ -237,6 +253,54 @@ def _collect_produced(tmp_dir: Path, info: Any) -> list[Path]:
     return produced
 
 
+def _diagnose_cookies(cookies_path: Path | None) -> None:
+    """Log strictly-redacted cookie diagnostics (never prints cookie values).
+
+    Only records: file existence, total line count, and boolean flags for
+    whether the file contains the 'auth_token' and 'ct0' key names.
+    """
+    if cookies_path is None:
+        logger.info("[cookie-diag] cookies file: None")
+        return
+    if not cookies_path.exists():
+        logger.info("[cookie-diag] cookies file: MISSING at %s", cookies_path)
+        return
+    try:
+        content = cookies_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        logger.warning("[cookie-diag] cannot read cookies file: %s", exc)
+        return
+    lines = content.splitlines()
+    has_auth_token = "auth_token" in content
+    has_ct0 = "ct0" in content
+    logger.info(
+        "[cookie-diag] cookies file: exists=True lines=%d has_auth_token=%s has_ct0=%s",
+        len(lines), has_auth_token, has_ct0,
+    )
+
+
+class _YtDlpDiagLogger:
+    """Lightweight yt-dlp logger that flags guest-token fallback (cookies ignored).
+
+    yt-dlp calls logger.debug/warning/error(msg). We only act on
+    'Downloading guest token' — a clear signal that yt-dlp fell back to
+    guest mode because it didn't find valid auth cookies.
+    """
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        if "downloading guest token" in msg.lower():
+            logger.warning(
+                "[yt-dlp] GUEST-TOKEN fallback detected — cookies likely ignored: %s",
+                msg,
+            )
+
+    def error(self, msg: str) -> None:
+        logger.error("[yt-dlp] %s", msg)
+
+
 def download(
     task: dict[str, Any],
     *,
@@ -256,6 +320,12 @@ def download(
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     opts = build_options(tmp_dir=tmp_dir, cookies_path=cookies_path, proxy=proxy)
+
+    # Strictly-redacted cookie diagnostics (never prints cookie values).
+    _diagnose_cookies(cookies_path)
+
+    # Lightweight yt-dlp logger: flags guest-token fallback (cookies ignored).
+    opts["logger"] = _YtDlpDiagLogger()
 
     progress_state = {"downloaded": 0, "total": 0, "speed": "", "title": task.get("title")}
 
