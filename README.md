@@ -22,7 +22,7 @@
 - 服务仅监听 `127.0.0.1:18923`，不暴露到局域网。
 
 ## 三、停止与升级
-- 停止服务：双击 `scripts/stop_ytdl.bat`（仅结束命令行含 `backend.server:app` 的进程）。
+- 停止服务：双击 `scripts/stop_ytdl.bat`（通过端口 18923 精准定位并停止进程）。
 - 升级 yt-dlp：双击 `scripts/update_ytdlp.bat`，完成后重新双击 `start_silent.vbs` 重启生效。
 
 ## 四、日常使用
