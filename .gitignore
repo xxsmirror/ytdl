@@ -35,3 +35,10 @@ tmp/
 temp/
 *.tmp
 *.bak
+
+# SQLite
+*.db
+*.sqlite
+
+# pytest
+.pytest_cache/

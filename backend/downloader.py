@@ -1,0 +1,253 @@
+"""yt-dlp isolation layer.
+
+This is the ONLY file allowed to `import yt_dlp`. It is responsible for:
+  - assembling download options (resume, retries, format, tmp dir, proxy, cookies)
+  - progress callback plumbing
+  - error classification into human-readable (error_code, message)
+  - filename sanitization + collision-safe final placement
+  - burning the per-task cookies.txt in a `finally` block (never persisted)
+
+Download intermediate files (`.part`, fragments) live under
+`{download_dir}/.ytdl_tmp/{task_id}/`. The final merged file is only moved
+into the official download directory after a fully successful download.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import yt_dlp
+
+logger = logging.getLogger("ytdl.downloader")
+
+# Windows-illegal characters plus control chars / newlines.
+_ILLEGAL_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_WS_RE = re.compile(r"\s+")
+
+# Keyword -> (error_code, chinese message)
+_ERROR_RULES: list[tuple[str, str, str]] = [
+    ("401", "AUTH_EXPIRED", "登录态已过期或需要登录，请刷新原网页后点击断点续传"),
+    ("403", "AUTH_EXPIRED", "登录态已过期或需要登录，请刷新原网页后点击断点续传"),
+    ("login required", "AUTH_EXPIRED", "登录态已过期或需要登录，请刷新原网页后点击断点续传"),
+    ("sign in", "AUTH_EXPIRED", "登录态已过期或需要登录，请刷新原网页后点击断点续传"),
+    ("timeout", "NETWORK", "网络连接或代理中断，请检查网络/代理后点击断点续传"),
+    ("connection", "NETWORK", "网络连接或代理中断，请检查网络/代理后点击断点续传"),
+    ("proxy", "NETWORK", "网络连接或代理中断，请检查网络/代理后点击断点续传"),
+    ("reset", "NETWORK", "网络连接或代理中断，请检查网络/代理后点击断点续传"),
+    ("no space left", "DISK_FULL", "目标磁盘剩余空间不足，请清理空间后重试"),
+    ("private", "UNAVAILABLE", "视频已删除、私密或暂不支持该链接"),
+    ("deleted", "UNAVAILABLE", "视频已删除、私密或暂不支持该链接"),
+    ("404", "UNAVAILABLE", "视频已删除、私密或暂不支持该链接"),
+    ("unsupported url", "UNAVAILABLE", "视频已删除、私密或暂不支持该链接"),
+]
+
+
+@dataclass
+class DownloadResult:
+    success: bool
+    file_path: Path | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    title: str | None = None
+
+
+ProgressSink = Callable[[dict[str, Any]], None]
+
+
+def sanitize_filename(name: str) -> str:
+    """Strip Windows-illegal chars, collapse whitespace, cap stem at 100 chars."""
+    if not name:
+        return "ytdl_video"
+    cleaned = _ILLEGAL_RE.sub(" ", name)
+    cleaned = _WS_RE.sub(" ", cleaned).strip()
+    if len(cleaned) > 100:
+        cleaned = cleaned[:100].rstrip()
+    return cleaned or "ytdl_video"
+
+
+def unique_destination(dest_dir: Path, stem: str, ext: str) -> Path:
+    """Return a non-colliding `dest_dir/stem.ext` (appends _1, _2 ...)."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    base = f"{stem}.{ext.lstrip('.')}"
+    candidate = dest_dir / base
+    if not candidate.exists():
+        return candidate
+    n = 1
+    while True:
+        candidate = dest_dir / f"{stem}_{n}.{ext.lstrip('.')}"
+        if not candidate.exists():
+            return candidate
+        n += 1
+
+
+def translate_error(exc: BaseException) -> tuple[str, str]:
+    """Map an exception to (error_code, chinese_message)."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    stderr = getattr(exc, "stderr", "") or ""
+    if isinstance(stderr, str):
+        text = f"{text} {stderr.lower()}"
+    for keyword, code, message in _ERROR_RULES:
+        if keyword in text:
+            return code, message
+    tail = str(exc).strip().splitlines()[-1][:200] if str(exc).strip() else ""
+    return "UNKNOWN", f"下载失败，请查看错误详情{tail}"
+
+
+def build_options(
+    *,
+    tmp_dir: Path,
+    cookies_path: Path | None,
+    proxy: str | None,
+) -> dict[str, Any]:
+    """Assemble the yt-dlp option dict for a single task."""
+    outtmpl = str(tmp_dir / "%(uploader_id,channel,extractor)s_%(id)s.%(ext)s")
+    opts: dict[str, Any] = {
+        "format": "bv*+ba/b",
+        "merge_output_format": "mp4",
+        "outtmpl": outtmpl,
+        "restrictfilenames": True,
+        "continuedl": True,
+        "retries": 5,
+        "fragment_retries": 10,
+        "socket_timeout": 30,
+        "nopart": False,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": True,
+    }
+    if cookies_path is not None:
+        opts["cookiefile"] = str(cookies_path)
+    if proxy:
+        opts["proxy"] = proxy
+    return opts
+
+
+def _burn_cookies(cookies_path: Path | None) -> None:
+    """Delete the per-task cookies file if it exists. Never raises."""
+    if cookies_path is None:
+        return
+    try:
+        if cookies_path.exists():
+            cookies_path.unlink()
+            logger.info("Burned cookies file: %s", cookies_path)
+    except OSError as exc:
+        logger.warning("Failed to burn cookies file %s: %s", cookies_path, exc)
+
+
+def _locate_produced(tmp_dir: Path, info: Any) -> Path | None:
+    """Find the final merged file under tmp_dir after a successful download."""
+    if isinstance(info, dict):
+        downloads = info.get("requested_downloads")
+        if isinstance(downloads, list) and downloads:
+            path = downloads[0].get("filepath") if isinstance(downloads[0], dict) else None
+            if path and Path(path).exists():
+                return Path(path)
+        path = info.get("filepath")
+        if path and Path(path).exists():
+            return Path(path)
+
+    candidates = [
+        p for p in tmp_dir.iterdir()
+        if p.is_file() and p.suffix.lower() != ".part"
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_mtime)
+
+
+def download(
+    task: dict[str, Any],
+    *,
+    download_dir: Path,
+    cookies_path: Path | None,
+    proxy: str | None,
+    on_progress: ProgressSink | None = None,
+    ydl_cls: type[yt_dlp.YoutubeDL] | None = None,
+) -> DownloadResult:
+    """Run a single yt-dlp download.
+
+    `cookies_path` is always burned in the `finally` block. On failure the
+    `.part` files remain under `.ytdl_tmp/{task_id}/` for resume.
+    """
+    task_id = task["id"]
+    tmp_dir = download_dir / ".ytdl_tmp" / task_id
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    opts = build_options(tmp_dir=tmp_dir, cookies_path=cookies_path, proxy=proxy)
+
+    progress_state = {"downloaded": 0, "total": 0, "speed": "", "title": task.get("title")}
+
+    def _hook(d: dict[str, Any]) -> None:
+        if d.get("status") == "downloading":
+            downloaded = int(d.get("downloaded_bytes") or 0)
+            total = int(d.get("total_bytes") or 0) or None
+            speed = d.get("speed") or ""
+            if total is not None:
+                progress_state["total"] = total
+            progress_state["downloaded"] = downloaded
+            progress_state["speed"] = speed
+            if d.get("filename"):
+                progress_state["title"] = Path(d["filename"]).stem
+            if on_progress is not None:
+                on_progress(
+                    {
+                        "downloaded_bytes": downloaded,
+                        "total_bytes": progress_state["total"],
+                        "speed_text": speed,
+                        "title": progress_state["title"],
+                    }
+                )
+
+    opts["progress_hooks"] = [_hook]
+
+    cls = ydl_cls or yt_dlp.YoutubeDL
+    ydl = cls(opts)
+    try:
+        try:
+            info = ydl.extract_info(task["url"], download=True)
+        except Exception as exc:
+            code, message = translate_error(exc)
+            logger.error("Download failed for %s: [%s] %s", task_id, code, exc)
+            return DownloadResult(
+                success=False,
+                error_code=code,
+                error_message=message,
+                downloaded_bytes=progress_state["downloaded"],
+                total_bytes=progress_state["total"],
+            )
+
+        produced = _locate_produced(tmp_dir, info)
+        if produced is None or not produced.exists():
+            code, message = translate_error(RuntimeError("未找到下载产物文件"))
+            return DownloadResult(
+                success=False,
+                error_code=code,
+                error_message=message,
+                downloaded_bytes=progress_state["downloaded"],
+                total_bytes=progress_state["total"],
+            )
+
+        stem = sanitize_filename(produced.stem)
+        ext = produced.suffix.lstrip(".") or "mp4"
+        final = unique_destination(download_dir, stem, ext)
+        shutil.move(str(produced), str(final))
+
+        title = info.get("title") if isinstance(info, dict) else None
+        return DownloadResult(
+            success=True,
+            file_path=final,
+            downloaded_bytes=progress_state["downloaded"],
+            total_bytes=progress_state["total"],
+            title=title,
+        )
+    finally:
+        _burn_cookies(cookies_path)
+
