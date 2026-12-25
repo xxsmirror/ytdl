@@ -1,7 +1,8 @@
 # HANDOFF.md — ytdl 开发交接记录
 
 ## 当前阶段
-- **状态**：Slice 1（本地后端核心 + 离线测试）已完成，`pytest -v` 35 passed / 0 failed。
+- **状态**：Slice 1（本地后端核心 + 离线测试）已完成，`pytest -v` 45 passed / 0 failed。
+  实机验收反馈的 3 个问题已修复（见下方「实机验收修复」）。
 - **Conda 环境**：`ytdl`（Python 3.11）。注意：本会话开始时该环境实际为空，
   已补装 `pytest fastapi uvicorn pydantic-settings httpx yt-dlp winotify`。
   后续会话若报 `No module named pytest`，先执行此安装步骤。
@@ -30,6 +31,21 @@
 5. `DELETE` 彻底清理 `.ytdl_tmp/{id}` 且不动正式文件 —— `test_server.py` + `test_worker.py`
 6. 启动崩溃恢复 `INTERRUPTED` —— `test_db.py` + `test_worker.py::test_startup_recovery`
 7. 文件名清洗与防重名 `_1` 后缀 —— `test_downloader.py`
+
+## 实机验收修复（3 项，仅 backend/ + tests/）
+1. **ANSI 控制字符清洗**：
+   - `backend/downloader.py`：yt-dlp 参数加 `"no_color": True`；新增
+     `strip_control_chars()`（正则剔除 ANSI 转义序列 `\x1b[...m` 及不可见控制字符），
+     在 `translate_error` 生成 `error_message` 前应用（含 stderr 分支）。
+   - `backend/notifier.py`：发送 winotify 前对 title/message 同样清洗，
+     防止非法字符导致 Windows Toast XML 渲染失败。
+2. **日志自动初始化**：`backend/server.py` 新增 `setup_logging()`——
+   RotatingFileHandler 写 `logs/ytdl.log`（上限 5MB、保留 2 份、UTF-8），
+   模块导入即执行（`uvicorn backend.server:app` 启动即自动建文件），
+   幂等防重复；任务失败（`ytdl.downloader`/`ytdl.worker` ERROR）与通知异常
+   （`ytdl.notifier` WARNING）均落盘。新增测试 `tests/test_slice1_fixes.py`。
+3. **错误归类**：`"no video could be found"`（及其变体 `no video formats found`）
+   归类为 `UNAVAILABLE`，不再落入 `UNKNOWN`。
 
 ## 下一步行动
 1. 开启新对话窗口，启动 **Slice 2**：`extension/`（Manifest V3 薄壳插件）。
