@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "ytdl 一键下载",
+  "version": "1.0.0",
+  "description": "浏览器一键触发本地 yt-dlp 静默下载：自动携带当前页面登录态、代理自动探测、大文件断点续传、失败显性提醒。",
+  "permissions": ["contextMenus", "activeTab", "cookies", "alarms"],
+  "host_permissions": [
+    "http://127.0.0.1:18923/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "ytdl 下载面板",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

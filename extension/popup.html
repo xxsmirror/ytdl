@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>ytdl 下载面板</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-info">
+      <span id="backend-dot" class="dot dot-unknown"></span>
+      <div class="topbar-text">
+        <div id="backend-status" class="topbar-status">正在检查后端连接…</div>
+        <div id="backend-detail" class="topbar-detail">yt-dlp 版本 - · 代理 -</div>
+      </div>
+    </div>
+    <button id="btn-current" class="btn btn-primary" type="button">下载当前页面</button>
+  </header>
+
+  <main id="task-list" class="task-list"></main>
+  <div id="empty-hint" class="empty">暂无下载任务，右键视频页面即可开始</div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
