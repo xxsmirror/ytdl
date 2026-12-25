@@ -43,3 +43,10 @@ scripts/_start_server.bat
 
 # pytest
 .pytest_cache/
+
+# Data
+data/
+
+# Cookies (never commit)
+cookies.txt
+
