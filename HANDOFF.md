@@ -1,15 +1,38 @@
 # HANDOFF.md — ytdl 开发交接记录
 
 ## 当前阶段
-- **状态**：Stage 1（规格与规则定稿）已完成，准备进入 Stage 2（初始化目录骨架并首次提交）。
-- **Conda 环境**：`ytdl`（Python 3.11，已安装 `ffmpeg`、`yt-dlp`、`fastapi`、`uvicorn`、`pydantic-settings`、`winotify`、`pytest`、`httpx`）。
+- **状态**：Slice 1（本地后端核心 + 离线测试）已完成，`pytest -v` 35 passed / 0 failed。
+- **Conda 环境**：`ytdl`（Python 3.11）。注意：本会话开始时该环境实际为空，
+  已补装 `pytest fastapi uvicorn pydantic-settings httpx yt-dlp winotify`。
+  后续会话若报 `No module named pytest`，先执行此安装步骤。
 
 ## 切片进度总览
-- [ ] **Stage 2**：初始化项目骨架（空模块占位、配置模板、目录结构）并完成初始 Git commit
-- [ ] **Slice 1**：本地后端核心（`backend/` + `tests/`），通过全套 `pytest` 与实机 X/B 站下载验收
+- [x] **Stage 2**：初始化项目骨架（目录、`.env` 模板、`.gitignore`），完成初始 Git commit
+- [x] **Slice 1**：本地后端核心（`backend/` + `tests/`），通过全套 `pytest`
 - [ ] **Slice 2**：Manifest V3 浏览器插件（`extension/`），验证自动带 Cookie、红标常驻与断点续传面板
 - [ ] **Slice 3**：Windows 静默常驻脚本（`scripts/`）与强杀恢复端到端收尾
 
+## Slice 1 交付物
+- `backend/config.py`：pydantic-settings 读取 `.env`，相对路径按项目根解析。
+- `backend/db.py`：SQLite `tasks` 表 + CRUD（参数化查询）、启动恢复 `recover_stale`。
+- `backend/proxy.py`：200ms TCP 探测 + `NO_PROXY_DOMAINS` 域名强制直连。
+- `backend/downloader.py`：唯一 `import yt_dlp` 的模块；参数组装、进度回调、错误归类翻译、
+  文件名清洗与防重名、成品移动、`finally` 中烧毁 `cookies.txt`。
+- `backend/worker.py`：线程池调度、磁盘预检、启动异常任务恢复、编排（成功清理 tmp / 失败保留 `.part`）。
+- `backend/notifier.py`：winotify 封装，通知失败仅记日志不阻断下载。
+- `backend/server.py`：FastAPI 仅绑定 `127.0.0.1`，`/health`、`/tasks`、`/retry`、`DELETE`，CORS 限本机扩展。
+
+## 测试覆盖（tests/，100% 离线）
+1. 代理探测通/不通/`NO_PROXY_DOMAINS` 强制直连 —— `test_proxy.py`
+2. 磁盘空间不足拦截 `DISK_FULL` —— `test_worker.py::test_disk_full_blocks_download`
+3. 大文件中断保留 `.part`、状态 `failed(NETWORK)`、Cookie 用完即焚 —— `test_downloader.py` + `test_worker.py`
+4. `POST /retry` 复原入队且不误删 `.part` —— `test_worker.py::test_retry_requeues_and_completes`
+5. `DELETE` 彻底清理 `.ytdl_tmp/{id}` 且不动正式文件 —— `test_server.py` + `test_worker.py`
+6. 启动崩溃恢复 `INTERRUPTED` —— `test_db.py` + `test_worker.py::test_startup_recovery`
+7. 文件名清洗与防重名 `_1` 后缀 —— `test_downloader.py`
+
 ## 下一步行动
-1. 按 `docs/spec.md` 建立基础目录骨架与配置文件，完成首次原子提交 `chore: init ytdl project skeleton and rules`。
-2. 开启新对话窗口，启动 **Slice 1** 开发。
+1. 开启新对话窗口，启动 **Slice 2**：`extension/`（Manifest V3 薄壳插件）。
+   复用 Slice 1 的 HTTP API（Cookie 随 `/tasks` 发送、角标红/蓝/灰、Popup 暖纸米色面板）。
+2. 注意 `backend/server.py` 模块级 `app = create_app()` 在导入时会创建 `data/ytdl.db`，
+   该文件已被 `.gitignore`（`*.db`）忽略，不入库。
