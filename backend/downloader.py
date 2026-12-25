@@ -53,6 +53,9 @@ _ERROR_RULES: list[tuple[str, str, str]] = [
     ("403", "AUTH_EXPIRED", "登录态已过期或需要登录，请刷新原网页后点击断点续传"),
     ("login required", "AUTH_EXPIRED", "登录态已过期或需要登录，请刷新原网页后点击断点续传"),
     ("sign in", "AUTH_EXPIRED", "登录态已过期或需要登录，请刷新原网页后点击断点续传"),
+    ("sign in to confirm", "AUTH_EXPIRED", "登录态已过期或需要登录，请刷新原网页后点击断点续传"),
+    ("not a bot", "AUTH_EXPIRED", "登录态已过期或需要登录，请刷新原网页后点击断点续传"),
+    ("confirm you are human", "AUTH_EXPIRED", "登录态已过期或需要登录，请刷新原网页后点击断点续传"),
     ("timeout", "NETWORK", "网络连接或代理中断，请检查网络/代理后点击断点续传"),
     ("connection", "NETWORK", "网络连接或代理中断，请检查网络/代理后点击断点续传"),
     ("proxy", "NETWORK", "网络连接或代理中断，请检查网络/代理后点击断点续传"),
@@ -112,17 +115,44 @@ def translate_error(exc: BaseException) -> tuple[str, str]:
 
     ANSI escape sequences and invisible control characters are stripped
     before the message is built so notifications never carry dirty bytes.
+    The message always keeps the concise chinese hint plus the truncated
+    original error tail (<=180 chars), regardless of error_code.
     """
     text = strip_control_chars(f"{type(exc).__name__}: {exc}").lower()
     stderr = getattr(exc, "stderr", "") or ""
     if isinstance(stderr, str):
         text = f"{text} {strip_control_chars(stderr).lower()}"
-    for keyword, code, message in _ERROR_RULES:
+
+    code, message = "UNKNOWN", "下载失败，请查看错误详情"
+    for keyword, c, msg in _ERROR_RULES:
         if keyword in text:
-            return code, message
+            code, message = c, msg
+            break
+
     raw_tail = str(exc).strip().splitlines()
-    tail = strip_control_chars(raw_tail[-1])[:200] if raw_tail else ""
-    return "UNKNOWN", f"下载失败，请查看错误详情{tail}"
+    tail = strip_control_chars(raw_tail[-1])[:180] if raw_tail else ""
+    if tail:
+        message = f"{message}｜{tail}"
+    return code, message
+
+
+def format_speed(speed: Any) -> str:
+    """Normalize a download speed into a human-readable string (e.g. 4.2 MB/s).
+
+    Accepts either a numeric bytes/sec value or an already-formatted string
+    from yt-dlp. Never returns a raw float to be persisted.
+    """
+    if not speed:
+        return ""
+    if isinstance(speed, (int, float)):
+        units = ["B/s", "KB/s", "MB/s", "GB/s"]
+        value = float(speed)
+        idx = 0
+        while value >= 1024 and idx < len(units) - 1:
+            value /= 1024
+            idx += 1
+        return f"{value:.1f} {units[idx]}"
+    return str(speed).strip()
 
 
 def build_options(
@@ -148,6 +178,7 @@ def build_options(
         "noprogress": True,
         "noplaylist": True,
         "no_color": True,
+        "format_sort": ["res", "ext:mp4:m4a"],
     }
     if cookies_path is not None:
         opts["cookiefile"] = str(cookies_path)
@@ -168,25 +199,42 @@ def _burn_cookies(cookies_path: Path | None) -> None:
         logger.warning("Failed to burn cookies file %s: %s", cookies_path, exc)
 
 
-def _locate_produced(tmp_dir: Path, info: Any) -> Path | None:
-    """Find the final merged file under tmp_dir after a successful download."""
+def _collect_produced(tmp_dir: Path, info: Any) -> list[Path]:
+    """Return all final merged files produced under tmp_dir (excluding .part/cookies).
+
+    Handles multi-video posts (a single tweet/post yielding several finished
+    videos) by scanning both the yt-dlp info dict and the tmp directory.
+    """
+    produced: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(path: Any) -> None:
+        if not path:
+            return
+        p = Path(path)
+        if p.exists() and p not in seen:
+            seen.add(p)
+            produced.append(p)
+
     if isinstance(info, dict):
         downloads = info.get("requested_downloads")
-        if isinstance(downloads, list) and downloads:
-            path = downloads[0].get("filepath") if isinstance(downloads[0], dict) else None
-            if path and Path(path).exists():
-                return Path(path)
-        path = info.get("filepath")
-        if path and Path(path).exists():
-            return Path(path)
+        if isinstance(downloads, list):
+            for d in downloads:
+                if isinstance(d, dict):
+                    _add(d.get("filepath"))
+        _add(info.get("filepath"))
 
-    candidates = [
-        p for p in tmp_dir.iterdir()
-        if p.is_file() and p.suffix.lower() != ".part"
-    ]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda p: p.stat().st_mtime)
+    if not produced:
+        # Fallback: any finished file in tmp_dir that is not a .part fragment or
+        # the per-task cookies.txt.
+        for p in sorted(tmp_dir.iterdir()):
+            if (
+                p.is_file()
+                and p.suffix.lower() != ".part"
+                and p.name != "cookies.txt"
+            ):
+                produced.append(p)
+    return produced
 
 
 def download(
@@ -227,7 +275,7 @@ def download(
                     {
                         "downloaded_bytes": downloaded,
                         "total_bytes": progress_state["total"],
-                        "speed_text": speed,
+                        "speed_text": format_speed(speed),
                         "title": progress_state["title"],
                     }
                 )
@@ -250,8 +298,8 @@ def download(
                 total_bytes=progress_state["total"],
             )
 
-        produced = _locate_produced(tmp_dir, info)
-        if produced is None or not produced.exists():
+        produced = _collect_produced(tmp_dir, info)
+        if not produced:
             code, message = translate_error(RuntimeError("未找到下载产物文件"))
             return DownloadResult(
                 success=False,
@@ -261,15 +309,19 @@ def download(
                 total_bytes=progress_state["total"],
             )
 
-        stem = sanitize_filename(produced.stem)
-        ext = produced.suffix.lstrip(".") or "mp4"
-        final = unique_destination(download_dir, stem, ext)
-        shutil.move(str(produced), str(final))
+        # Multi-video support: move every finished file with collision-safe naming.
+        moved: list[Path] = []
+        for src in produced:
+            stem = sanitize_filename(src.stem)
+            ext = src.suffix.lstrip(".") or "mp4"
+            final = unique_destination(download_dir, stem, ext)
+            shutil.move(str(src), str(final))
+            moved.append(final)
 
         title = info.get("title") if isinstance(info, dict) else None
         return DownloadResult(
             success=True,
-            file_path=final,
+            file_path=moved[0],
             downloaded_bytes=progress_state["downloaded"],
             total_bytes=progress_state["total"],
             title=title,

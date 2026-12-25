@@ -40,13 +40,49 @@ async function refreshBadge() {
   }
 }
 
-// 仅提取目标 URL 域名的 Cookie，转标准 Netscape cookies.txt（7 列 Tab 分隔）。
-// session cookie 过期时间填 0。严禁导出其他域名 Cookie。
+// 短链/别名域名映射：避免短链页面抓空 Cookie（仅拉取对应主站，不导出无关站点）。
+const ALIAS_TARGETS = {
+  "x.com": ["https://x.com/", "https://twitter.com/"],
+  "twitter.com": ["https://x.com/", "https://twitter.com/"],
+  "t.co": ["https://x.com/", "https://twitter.com/"],
+  "youtu.be": ["https://www.youtube.com/"],
+  "b23.tv": ["https://www.bilibili.com/"],
+  "redd.it": ["https://www.reddit.com/"],
+  "vt.tiktok.com": ["https://www.tiktok.com/"],
+  "vm.tiktok.com": ["https://www.tiktok.com/"],
+};
+
+// 将 X/Twitter 的 auth_token、ct0 从 .x.com 镜像到 .twitter.com（缺失时补一份），
+// 解决 yt-dlp 走 twitter.com 域名鉴权拿不到登录态的问题。严禁打印任何 Cookie 值。
+function mirrorTwitterCookies(cookies) {
+  const out = cookies.slice();
+  const twitterNames = new Set(
+    cookies
+      .filter((c) => (c.domain || "").endsWith(".twitter.com"))
+      .map((c) => c.name)
+  );
+  for (const c of cookies) {
+    const dom = c.domain || "";
+    if (dom.endsWith(".x.com") && (c.name === "auth_token" || c.name === "ct0")) {
+      if (!twitterNames.has(c.name)) {
+        out.push(Object.assign({}, c, { domain: ".twitter.com" }));
+      }
+    }
+  }
+  return out;
+}
+
+// 统一 Netscape cookies.txt 导出（7 列 Tab 分隔）。
+// 严格对齐 domain 与 include_subdomains：includeSub = !c.hostOnly；
+// includeSub 为 true 且 domain 不以 . 开头则补 .，反之去掉前导 .。
+// expirationDate 必须取整（session cookie 填 0），严禁出现小数点。
 function cookiesToNetscape(cookies) {
   const lines = ["# Netscape HTTP Cookie File"];
   for (const c of cookies) {
-    const domain = c.domain || "";
-    const includeSubdomains = domain.startsWith(".") ? "TRUE" : "FALSE";
+    const includeSub = !c.hostOnly;
+    let domain = c.domain || "";
+    if (includeSub && !domain.startsWith(".")) domain = "." + domain;
+    if (!includeSub && domain.startsWith(".")) domain = domain.slice(1);
     const expiration =
       typeof c.expirationDate === "number" && c.expirationDate > 0
         ? Math.floor(c.expirationDate)
@@ -55,7 +91,7 @@ function cookiesToNetscape(cookies) {
     lines.push(
       [
         domain,
-        includeSubdomains,
+        includeSub ? "TRUE" : "FALSE",
         c.path || "/",
         secure,
         String(expiration),
@@ -69,7 +105,25 @@ function cookiesToNetscape(cookies) {
 
 async function extractCookies(url) {
   try {
-    const cookies = await chrome.cookies.getAll({ url });
+    let cookies = [];
+    let host = "";
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch (err) {
+      host = "";
+    }
+    const targets = ALIAS_TARGETS[host];
+    if (targets) {
+      for (const t of targets) {
+        const got = await chrome.cookies.getAll({ url: t });
+        if (got) cookies = cookies.concat(got);
+      }
+      if (host === "x.com" || host === "twitter.com" || host === "t.co") {
+        cookies = mirrorTwitterCookies(cookies);
+      }
+    } else {
+      cookies = await chrome.cookies.getAll({ url });
+    }
     return cookies && cookies.length ? cookiesToNetscape(cookies) : null;
   } catch (err) {
     return null; // Cookie 提取失败不阻断提交，角标会显性反映后端状态

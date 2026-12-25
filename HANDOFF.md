@@ -1,11 +1,13 @@
 # HANDOFF.md — ytdl 开发交接记录
 
 ## 当前阶段
-- **状态**：Slice 1（本地后端核心 + 离线测试）已完成，`pytest -v` 45 passed / 0 failed。
-  实机验收反馈的 3 个问题已修复（见下方「实机验收修复」）。
-- **Slice 2（Manifest V3 浏览器插件）已完成代码交付**：`extension/` 全部文件落地，
-  后台逻辑（Netscape Cookie 转换、四态角标优先级）经 Node 桩冒烟验证全绿；
-  待人工完成实机验收（Chrome/Edge 开发者模式加载、X/B 站真实下载、断代理模拟失败与续传）。
+- **状态**：全部切片（Stage 2 / Slice 1 / Slice 2 / Slice 3）已完成代码交付。
+  `pytest -v` 58 passed / 0 failed（ytdl Conda 环境）。
+- **Slice 3（Windows 静默常驻 + 多站点实机兼容修复）已完成**：
+  - `scripts/start_silent.vbs`、`scripts/stop_ytdl.bat`、`scripts/update_ytdlp.bat`、`README.md` 落地。
+  - 多站点 Cookie 别名映射 + Netscape 格式对齐（extension/）。
+  - `yt-dlp` 多站点防坑参数（noplaylist / format_sort）、多视频搬运、速度格式化、报错归类（backend/downloader.py）。
+  - 失败后清理 0 字节空临时目录、保留 `.part`（backend/worker.py）。
 - **Conda 环境**：`ytdl`（Python 3.11）。注意：本会话开始时该环境实际为空，
   已补装 `pytest fastapi uvicorn pydantic-settings httpx yt-dlp winotify`。
   后续会话若报 `No module named pytest`，先执行此安装步骤。
@@ -16,7 +18,7 @@
 - [x] **Stage 2**：初始化项目骨架（目录、`.env` 模板、`.gitignore`），完成初始 Git commit
 - [x] **Slice 1**：本地后端核心（`backend/` + `tests/`），通过全套 `pytest`
 - [x] **Slice 2**：Manifest V3 浏览器插件（`extension/`），代码交付完成，待实机验收
-- [ ] **Slice 3**：Windows 静默常驻脚本（`scripts/`）与强杀恢复端到端收尾
+- [x] **Slice 3**：Windows 静默常驻脚本（`scripts/`）与多站点兼容修复，全部完成
 
 ## Slice 1 交付物
 - `backend/config.py`：pydantic-settings 读取 `.env`，相对路径按项目根解析。
@@ -79,11 +81,28 @@
   失败红 / 进行中蓝 / 空闲清空，共 11 项全 PASS。
 - `pytest -v`（ytdl 环境）45 passed / 0 failed，后端零改动。
 
+## Slice 3 交付物
+- `scripts/start_silent.vbs`：相对定位项目根，用
+  `E:\PythonEnvironment\conda\envs\ytdl\pythonw.exe` 无黑框启动
+  `uvicorn backend.server:app --host 127.0.0.1 --port 18923`；启动前探测端口，已运行则退出。
+- `scripts/stop_ytdl.bat`：PowerShell 精准结束命令行含 `backend.server:app` 的
+  `pythonw.exe`/`python.exe`，不误杀其他 Python 进程。
+- `scripts/update_ytdlp.bat`：`python.exe -m pip install -U yt-dlp` 后提示重启服务。
+- `README.md`：插件加载、`shell:startup` 开机常驻、停止与升级说明。
+- `extension/`：`cookiesToNetscape` 严格按 `!hostOnly` 对齐 domain/includeSubdomains，
+  `expirationDate` 取整；新增短链别名映射（x/twitter/t.co、youtu.be、b23.tv、redd.it、
+  tiktok 短链）与 X 的 auth_token/ct0 镜像；右键/Popup/断点续传统一共用导出函数。
+- `backend/downloader.py`：`noplaylist`、`format_sort=["res","ext:mp4:m4a"]`；
+  多视频成品全部安全搬运（`file_path` 记首个）；`format_speed` 人类可读速度；
+  `Sign in to confirm`/`not a bot` 归类 `AUTH_EXPIRED`；`error_message` 统一
+  中文提示 + 截断尾行（≤180 字符）。
+- `backend/worker.py`：失败后 `_prune_empty_tmp` 清理 0 字节空临时目录，保留 `.part`；
+  修复 `_write_cookies` 返回已落盘 cookies 路径，确保 downloader 用完即焚。
+- `tests/test_slice3.py`：13 项离线用例覆盖上述全部后端改动。
+
 ## 下一步行动
-1. 人工实机验收 Slice 2：Chrome/Edge 开发者模式加载 `extension/` 零报错零警告；
-   X（含登录视频）/B站右键下载成功；断代理模拟失败后红标 + Popup 中文原因，
-   恢复后「断点续传」续完；「放弃并清理」确认 `.ytdl_tmp/{id}` 彻底删除。
-2. 开启 **Slice 3**：`scripts/start_silent.vbs`、`scripts/update_ytdlp.bat`、
-   日志轮转与强杀恢复端到端收尾。
+1. 人工实机验收：Chrome/Edge 加载 `extension/` 零报错；X/YouTube/B站真实下载；
+   断代理模拟失败后红标 + Popup 中文原因；「断点续传」续完；「放弃并清理」彻底删除。
+2. 双击 `start_silent.vbs` 验证无黑框常驻；`stop_ytdl.bat` 精准停止；`update_ytdlp.bat` 升级。
 3. 注意 `backend/server.py` 模块级 `app = create_app()` 在导入时会创建 `data/ytdl.db`，
    该文件已被 `.gitignore`（`*.db`）忽略，不入库。

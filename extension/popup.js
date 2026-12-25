@@ -128,7 +128,7 @@ function buildCard(task) {
   const meta = el("div", "meta-row");
   meta.append(
     el("span", null, downloadedText + (task.total_bytes > 0 ? " · " + progress.toFixed(0) + "%" : "")),
-    el("span", null, task.speed_text || ""),
+    el("span", null, formatSpeed(task.speed_text)),
   );
   card.appendChild(meta);
 
@@ -193,11 +193,63 @@ function notifyBackground() {
   }
 }
 
+function formatSpeed(text) {
+  if (!text) return "";
+  const s = String(text).trim();
+  if (s === "" || s === "0") return "";
+  if (s.indexOf("/") !== -1) return s; // 已是人类可读单位
+  const n = Number(s);
+  if (!isNaN(n) && isFinite(n)) {
+    const units = ["B/s", "KB/s", "MB/s", "GB/s"];
+    let v = n;
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return v.toFixed(1) + " " + units[i];
+  }
+  return s;
+}
+
+// 短链/别名域名映射（与 background.js 保持一致，避免短链抓空 Cookie）。
+const ALIAS_TARGETS = {
+  "x.com": ["https://x.com/", "https://twitter.com/"],
+  "twitter.com": ["https://x.com/", "https://twitter.com/"],
+  "t.co": ["https://x.com/", "https://twitter.com/"],
+  "youtu.be": ["https://www.youtube.com/"],
+  "b23.tv": ["https://www.bilibili.com/"],
+  "redd.it": ["https://www.reddit.com/"],
+  "vt.tiktok.com": ["https://www.tiktok.com/"],
+  "vm.tiktok.com": ["https://www.tiktok.com/"],
+};
+
+function mirrorTwitterCookies(cookies) {
+  const out = cookies.slice();
+  const twitterNames = new Set(
+    cookies
+      .filter((c) => (c.domain || "").endsWith(".twitter.com"))
+      .map((c) => c.name)
+  );
+  for (const c of cookies) {
+    const dom = c.domain || "";
+    if (dom.endsWith(".x.com") && (c.name === "auth_token" || c.name === "ct0")) {
+      if (!twitterNames.has(c.name)) {
+        out.push(Object.assign({}, c, { domain: ".twitter.com" }));
+      }
+    }
+  }
+  return out;
+}
+
+// 统一 Netscape cookies.txt 导出（与 background.js 保持一致）。
 function cookiesToNetscape(cookies) {
   const lines = ["# Netscape HTTP Cookie File"];
   for (const c of cookies) {
-    const domain = c.domain || "";
-    const includeSubdomains = domain.startsWith(".") ? "TRUE" : "FALSE";
+    const includeSub = !c.hostOnly;
+    let domain = c.domain || "";
+    if (includeSub && !domain.startsWith(".")) domain = "." + domain;
+    if (!includeSub && domain.startsWith(".")) domain = domain.slice(1);
     const expiration =
       typeof c.expirationDate === "number" && c.expirationDate > 0
         ? Math.floor(c.expirationDate)
@@ -205,7 +257,7 @@ function cookiesToNetscape(cookies) {
     lines.push(
       [
         domain,
-        includeSubdomains,
+        includeSub ? "TRUE" : "FALSE",
         c.path || "/",
         c.secure ? "TRUE" : "FALSE",
         String(expiration),
@@ -217,13 +269,39 @@ function cookiesToNetscape(cookies) {
   return lines.join("\n") + "\n";
 }
 
+async function extractCookies(url) {
+  try {
+    let cookies = [];
+    let host = "";
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch (err) {
+      host = "";
+    }
+    const targets = ALIAS_TARGETS[host];
+    if (targets) {
+      for (const t of targets) {
+        const got = await chrome.cookies.getAll({ url: t });
+        if (got) cookies = cookies.concat(got);
+      }
+      if (host === "x.com" || host === "twitter.com" || host === "t.co") {
+        cookies = mirrorTwitterCookies(cookies);
+      }
+    } else {
+      cookies = await chrome.cookies.getAll({ url });
+    }
+    return cookies && cookies.length ? cookiesToNetscape(cookies) : null;
+  } catch (err) {
+    return null;
+  }
+}
+
 // 断点续传：自动重拉该链接最新 Cookie 后调用 /retry（解决 Cookie 过期刷新页面场景）
 async function retryTask(task, btn) {
   btn.disabled = true;
   btn.textContent = "续传中…";
   try {
-    const cookies = await chrome.cookies.getAll({ url: task.url });
-    const cookiesTxt = cookies && cookies.length ? cookiesToNetscape(cookies) : null;
+    const cookiesTxt = await extractCookies(task.url);
     await fetchJson(`${API_BASE}/tasks/${encodeURIComponent(task.id)}/retry`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -268,8 +346,7 @@ async function downloadCurrent() {
     if (!tab || !tab.url || !/^https?:/i.test(tab.url)) {
       throw new Error("当前页面不是可下载的 http(s) 页面");
     }
-    const cookies = await chrome.cookies.getAll({ url: tab.url });
-    const cookiesTxt = cookies && cookies.length ? cookiesToNetscape(cookies) : null;
+    const cookiesTxt = await extractCookies(tab.url);
     const res = await fetch(API_BASE + "/tasks", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

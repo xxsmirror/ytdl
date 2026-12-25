@@ -63,17 +63,23 @@ class TaskWorker:
             return float("inf")
 
     def _write_cookies(self, task_id: str, cookies_txt: str | None) -> Path | None:
-        """Write cookies to the task tmp dir; return its path (or None)."""
-        if not cookies_txt:
-            return None
+        """Write cookies to the task tmp dir; return its path (or None).
+
+        The HTTP layer may already have written cookies.txt for this task
+        (create/retry); in that case we simply return that path so the
+        downloader burns it in its `finally` block. Never logs cookie content.
+        """
         cookies_path = self.download_dir / ".ytdl_tmp" / task_id / "cookies.txt"
-        cookies_path.parent.mkdir(parents=True, exist_ok=True)
-        cookies_path.write_text(cookies_txt, encoding="utf-8")
-        try:
-            cookies_path.chmod(0o600)
-        except OSError:
-            pass
-        return cookies_path
+        if cookies_txt:
+            cookies_path.parent.mkdir(parents=True, exist_ok=True)
+            cookies_path.write_text(cookies_txt, encoding="utf-8")
+        if cookies_path.exists():
+            try:
+                cookies_path.chmod(0o600)
+            except OSError:
+                pass
+            return cookies_path
+        return None
 
     def _cleanup_tmp(self, task_id: str) -> None:
         tmp_dir = self.download_dir / ".ytdl_tmp" / task_id
@@ -84,6 +90,24 @@ class TaskWorker:
             return
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _prune_empty_tmp(self, task_id: str) -> None:
+        """After a failure (cookies.txt already burned), remove the tmp dir only
+        when it holds no files. `.part` fragments MUST be preserved for resume."""
+        tmp_dir = self.download_dir / ".ytdl_tmp" / task_id
+        if not tmp_dir.exists():
+            return
+        try:
+            entries = list(tmp_dir.iterdir())
+        except OSError as exc:
+            logger.warning("Cannot inspect tmp dir %s: %s", tmp_dir, exc)
+            return
+        if not entries:
+            try:
+                tmp_dir.rmdir()
+                logger.info("Pruned empty tmp dir for task %s", task_id)
+            except OSError as exc:
+                logger.warning("Failed to prune empty tmp dir %s: %s", tmp_dir, exc)
 
     def _process(self, task_id: str) -> None:
         task = db.get_task(self.db_path, task_id)
@@ -148,7 +172,9 @@ class TaskWorker:
             )
             notifier.notify_success("下载完成", f"已保存：{result.file_path.name}")
         else:
-            # Keep .part for resume; downloader already burned cookies.
+            # Cookies.txt already burned by downloader; prune empty shell dir,
+            # but keep .part fragments for resume.
+            self._prune_empty_tmp(task_id)
             progress = (
                 round(result.downloaded_bytes / result.total_bytes * 100, 1)
                 if result.total_bytes else 0.0
