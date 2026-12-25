@@ -67,6 +67,11 @@ class SpeedFakeYDL:
 
 
 # ---- yt-dlp options --------------------------------------------------------
+def test_build_options_has_concurrent_fragment_downloads(tmp_path):
+    opts = build_options(tmp_dir=tmp_path, cookies_path=None, proxy=None)
+    assert opts.get("concurrent_fragment_downloads") == 4
+
+
 def test_build_options_has_noplaylist_and_format_sort(tmp_path):
     opts = build_options(tmp_dir=tmp_path, cookies_path=None, proxy=None)
     assert opts.get("noplaylist") is True

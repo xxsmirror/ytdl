@@ -188,6 +188,7 @@ def build_options(
         "continuedl": True,
         "retries": 5,
         "fragment_retries": 10,
+        "concurrent_fragment_downloads": 4,
         "socket_timeout": 30,
         "nopart": False,
         "quiet": True,
