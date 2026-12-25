@@ -10,6 +10,8 @@ Routes:
 
 from __future__ import annotations
 
+import logging
+import logging.handlers
 import re
 import shutil
 from contextlib import asynccontextmanager
@@ -21,10 +23,48 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from . import db
-from .config import Settings, get_settings
+from .config import PROJECT_ROOT, Settings, get_settings
 from .worker import TaskWorker
 
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def setup_logging(log_dir: Path | None = None) -> None:
+    """Configure the root logger with a rotating file handler (rule 20).
+
+    Creating the app via `uvicorn backend.server:app` imports this module,
+    which triggers logging setup: `logs/ytdl.log` is created automatically,
+    capped at 5MB with 2 backups, UTF-8 encoded. Idempotent: re-calling with
+    the same target directory is a no-op; a different directory re-configures
+    (used by tests to point logging at a tmp dir).
+    """
+    target_dir = Path(log_dir) if log_dir is not None else (PROJECT_ROOT / "logs")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    log_file = target_dir / "ytdl.log"
+
+    root = logging.getLogger()
+    for handler in root.handlers:
+        if (
+            isinstance(handler, logging.handlers.RotatingFileHandler)
+            and Path(handler.baseFilename).parent == target_dir.resolve()
+        ):
+            return  # already configured for this directory
+
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    file_handler = logging.handlers.RotatingFileHandler(
+        log_file, maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8"
+    )
+    file_handler.setFormatter(formatter)
+    root.addHandler(file_handler)
+
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+    root.addHandler(console_handler)
+
+    root.setLevel(logging.INFO)
+    logging.getLogger("ytdl").info("Logging initialized -> %s", log_file)
 
 
 def _validate_task_id(task_id: str) -> None:
@@ -169,4 +209,6 @@ def _yt_dlp_version() -> str:
 
 
 # Module-level app for `uvicorn backend.server:app`.
+# Importing this module configures logging (creates logs/ytdl.log) first.
+setup_logging()
 app = create_app()

@@ -29,6 +29,24 @@ logger = logging.getLogger("ytdl.downloader")
 _ILLEGAL_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 _WS_RE = re.compile(r"\s+")
 
+# ANSI escape sequences (OSC / CSI / 2-char / stray ESC) + invisible controls.
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC: ESC ] ... BEL or ESC \
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"           # CSI: ESC [ ... final byte
+    r"|\x1b[@-Z\\-_]"                      # 2-char escapes (ESC M etc.)
+    r"|\x1b."                              # any other ESC + one char
+)
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def strip_control_chars(text: str) -> str:
+    """Remove ANSI escape sequences and invisible control characters."""
+    if not text:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    cleaned = _CONTROL_RE.sub("", cleaned)
+    return cleaned.strip()
+
 # Keyword -> (error_code, chinese message)
 _ERROR_RULES: list[tuple[str, str, str]] = [
     ("401", "AUTH_EXPIRED", "登录态已过期或需要登录，请刷新原网页后点击断点续传"),
@@ -44,6 +62,8 @@ _ERROR_RULES: list[tuple[str, str, str]] = [
     ("deleted", "UNAVAILABLE", "视频已删除、私密或暂不支持该链接"),
     ("404", "UNAVAILABLE", "视频已删除、私密或暂不支持该链接"),
     ("unsupported url", "UNAVAILABLE", "视频已删除、私密或暂不支持该链接"),
+    ("no video could be found", "UNAVAILABLE", "视频已删除、私密或暂不支持该链接"),
+    ("no video formats found", "UNAVAILABLE", "视频已删除、私密或暂不支持该链接"),
 ]
 
 
@@ -88,15 +108,20 @@ def unique_destination(dest_dir: Path, stem: str, ext: str) -> Path:
 
 
 def translate_error(exc: BaseException) -> tuple[str, str]:
-    """Map an exception to (error_code, chinese_message)."""
-    text = f"{type(exc).__name__}: {exc}".lower()
+    """Map an exception to (error_code, chinese_message).
+
+    ANSI escape sequences and invisible control characters are stripped
+    before the message is built so notifications never carry dirty bytes.
+    """
+    text = strip_control_chars(f"{type(exc).__name__}: {exc}").lower()
     stderr = getattr(exc, "stderr", "") or ""
     if isinstance(stderr, str):
-        text = f"{text} {stderr.lower()}"
+        text = f"{text} {strip_control_chars(stderr).lower()}"
     for keyword, code, message in _ERROR_RULES:
         if keyword in text:
             return code, message
-    tail = str(exc).strip().splitlines()[-1][:200] if str(exc).strip() else ""
+    raw_tail = str(exc).strip().splitlines()
+    tail = strip_control_chars(raw_tail[-1])[:200] if raw_tail else ""
     return "UNKNOWN", f"下载失败，请查看错误详情{tail}"
 
 
@@ -122,6 +147,7 @@ def build_options(
         "no_warnings": True,
         "noprogress": True,
         "noplaylist": True,
+        "no_color": True,
     }
     if cookies_path is not None:
         opts["cookiefile"] = str(cookies_path)

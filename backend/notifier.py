@@ -8,8 +8,27 @@ error record; notifications are a convenience layer.
 from __future__ import annotations
 
 import logging
+import re
 
 logger = logging.getLogger("ytdl.notifier")
+
+# Strip ANSI escapes + invisible controls before Toast XML sees the text.
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[@-Z\\-_]"
+    r"|\x1b."
+)
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def strip_control_chars(text: str) -> str:
+    """Remove ANSI escape sequences and invisible control characters."""
+    if not text:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    cleaned = _CONTROL_RE.sub("", cleaned)
+    return cleaned.strip()
 
 try:  # optional dependency; degrade gracefully in headless/test envs
     from winotify import Notification  # type: ignore
@@ -20,6 +39,9 @@ except Exception:  # pragma: no cover - environment dependent
 
 
 def _safe_notify(title: str, message: str, *, kind: str) -> None:
+    # Clean control characters so Windows Toast XML never sees illegal bytes.
+    title = strip_control_chars(title)
+    message = strip_control_chars(message)
     if not _HAS_WINOTIFY:
         logger.info("[notify:%s] %s: %s", kind, title, message)
         return
