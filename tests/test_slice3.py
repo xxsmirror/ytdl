@@ -129,6 +129,12 @@ def test_sign_in_to_confirm_classified_as_auth_expired():
     assert "登录态已过期" in msg
 
 
+def test_timed_out_classified_as_network():
+    code, msg = downloader.translate_error(RuntimeError("request timed out"))
+    assert code == "NETWORK"
+    assert "网络连接或代理中断" in msg
+
+
 def test_not_a_bot_classified_as_auth_expired():
     code, _ = downloader.translate_error(RuntimeError("not a bot"))
     assert code == "AUTH_EXPIRED"

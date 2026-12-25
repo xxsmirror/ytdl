@@ -57,6 +57,7 @@ _ERROR_RULES: list[tuple[str, str, str]] = [
     ("not a bot", "AUTH_EXPIRED", "登录态已过期或需要登录，请刷新原网页后点击断点续传"),
     ("confirm you are human", "AUTH_EXPIRED", "登录态已过期或需要登录，请刷新原网页后点击断点续传"),
     ("timeout", "NETWORK", "网络连接或代理中断，请检查网络/代理后点击断点续传"),
+    ("timed out", "NETWORK", "网络连接或代理中断，请检查网络/代理后点击断点续传"),
     ("connection", "NETWORK", "网络连接或代理中断，请检查网络/代理后点击断点续传"),
     ("proxy", "NETWORK", "网络连接或代理中断，请检查网络/代理后点击断点续传"),
     ("reset", "NETWORK", "网络连接或代理中断，请检查网络/代理后点击断点续传"),

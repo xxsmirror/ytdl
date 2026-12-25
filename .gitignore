@@ -35,6 +35,7 @@ tmp/
 temp/
 *.tmp
 *.bak
+scripts/_start_server.bat
 
 # SQLite
 *.db
